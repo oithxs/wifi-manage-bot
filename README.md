@@ -19,6 +19,7 @@ Authentik の Webhook で部員トークン `wifi-<username>` を発行し、そ
 書き込む。iac の `roles/radius` の play と同じ操作を継続的に行うもので、play は
 初回構築と手動の一括操作・再発行 (`radius_wifi_rotate_users`) 用に残る。
 `WIFI_MEMBER_GROUP` が空のときは発行しない (読み取り専用の Bot として動く)。
+`WIFI_PROVISION_INTERVAL` を指定する場合は 0 より大きい duration にする。
 
 ## 構成
 
@@ -88,7 +89,8 @@ cd src && go build -o ../wifi-manage-bot .   # 静的バイナリ (CGO 不要)
 Bot の登録コマンド (`/connect`, `/wifi`, `/access-log`) はギルド限定で
 起動直後 (Ready) に同期する。トークンを替えて再起動すれば反映される。
 現行の一覧にないコマンド (証明書版の `/issue` `/reissue` や旧 Python 版の
-`/wifi-cert` 等) は起動時に自動で削除する (bot.go の `deleteStaleCommands`)。
+`/wifi-cert` 等) は起動時のギルドコマンド一括上書きで削除する。古いグローバル
+コマンドも同時に削除する。
 
 ## 設計メモ
 
@@ -105,7 +107,8 @@ Bot の登録コマンド (`/connect`, `/wifi`, `/access-log`) はギルド限�
   パスワードが入る経路はない。プロビジョニングのログにも部員の username しか出ない
 - **失敗しても users ファイルを壊さない**: Authentik に届かないあいだや、一部の部員の
   パスワードが読めないときは users ファイルを書き換えない (接続中の部員への影響が
-  ないようにする)。次の周期 (または Webhook) で直る
+  ないようにする)。一般的な失敗は次の周期 (または Webhook) で再試行する。トークン
+  identifier の衝突時は該当部員の既存行を保持して他の部員を更新し、管理者ログに記録する
 - **トークンの失効に備える**: 部員トークンの `view_key` が 404 になったら、トークンを
   作り直して新しいパスワードを発行する (旧パスワードは使えなくなっているため)
 - **Bot が止まると発行も止まる**: Discord へのログインに失敗するとプロセスごと再起動する

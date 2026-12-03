@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/bwmarrin/discordgo"
 )
@@ -13,17 +14,8 @@ import (
 
 func (b *bot) handleConnect(s *discordgo.Session, i *discordgo.InteractionCreate) {
 	deferEphemeral(s, i)
-	if b.cfg.authentikURL == "" || b.cfg.authentikToken == "" {
-		b.followError(s, i, "この Bot は Authentik と連携されていません。管理者に連絡してください。")
-		return
-	}
-	username, err := b.authentik.usernameForDiscord(interactionUser(i).ID)
-	if err != nil {
-		b.followError(s, i, "Authentik に接続できませんでした: "+errReason(err))
-		return
-	}
-	if username == "" {
-		sendConnectPrompt(b.cfg, s, i)
+	username, ok := b.linked(s, i)
+	if !ok {
 		return
 	}
 	password, err := b.authentik.wifiPassword(username)
@@ -105,8 +97,33 @@ func (b *bot) handleAccessLog(s *discordgo.Session, i *discordgo.InteractionCrea
 	if infoErr != nil {
 		text += "\n⚠️ Authentik から連携状況を取得できませんでした: " + errReason(infoErr)
 	}
-	followEphemeral(s, i, &discordgo.WebhookParams{
-		Content:         text,
-		AllowedMentions: &discordgo.MessageAllowedMentions{},
-	})
+	for _, part := range splitMessage(text, 2000) {
+		followEphemeral(s, i, &discordgo.WebhookParams{
+			Content:         part,
+			AllowedMentions: &discordgo.MessageAllowedMentions{},
+		})
+	}
+}
+
+func splitMessage(text string, maxUnits int) []string {
+	if maxUnits <= 0 {
+		return []string{text}
+	}
+	parts := make([]string, 0)
+	var part strings.Builder
+	units := 0
+	for _, r := range text {
+		runeUnits := utf16.RuneLen(r)
+		if units+runeUnits > maxUnits && part.Len() > 0 {
+			parts = append(parts, part.String())
+			part.Reset()
+			units = 0
+		}
+		part.WriteRune(r)
+		units += runeUnits
+	}
+	if part.Len() > 0 || len(parts) == 0 {
+		parts = append(parts, part.String())
+	}
+	return parts
 }

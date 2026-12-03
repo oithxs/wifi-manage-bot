@@ -1,13 +1,3 @@
-// Wi-Fi 部員のプロビジョニング。Authentik の部員グループの有効なユーザーごとに
-// App パスワード トークン (wifi-<username>) を発行し、その key (= Wi-Fi のパスワード) を
-// FreeRADIUS の users ファイルに書き込む。
-//
-// iac の roles/radius が play でやっていた操作と同じものを、起動時・一定間隔・
-// Authentik の Webhook で行う。play は初回構築と手動の一括操作・再発行
-// (radius_wifi_rotate_users) 用にそのまま残る。どちらで書いても users ファイルの
-// 内容は同じになる。
-//
-// トークンの key (パスワード) はログに出力しない。
 package main
 
 import (
@@ -19,7 +9,9 @@ import (
 	"io/fs"
 	"log"
 	"maps"
+	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -81,6 +73,9 @@ func (p *provisioner) run(ctx context.Context) {
 			return
 		case <-ticker.C:
 		case <-p.pending:
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		start := time.Now()
 		if err := p.reconcile(); err != nil {
@@ -192,11 +187,15 @@ func (p *provisioner) reconcile() error {
 	}
 	managedByUsername := make(map[string]tokenRef, len(managed))
 	for _, token := range managed {
-		managedByUsername[token.username] = token
+		if token.identifier == p.cfg.tokenPrefix+token.username {
+			managedByUsername[token.username] = token
+		}
 	}
 
 	// トークンがない部員には作って、新しいパスワードを key に設定する
 	passwords := make(map[string]string, len(usernames))
+	retainedLines := make(map[string]string)
+	skippedCollisions := make(map[string]bool)
 	var errs []error
 	for _, username := range usernames {
 		if _, have := managedByUsername[username]; have {
@@ -204,6 +203,19 @@ func (p *provisioner) reconcile() error {
 		}
 		password, err := p.createToken(username, memberPK[username])
 		if err != nil {
+			if isTokenIdentifierConflict(err) {
+				line, found, readErr := existingUserLine(p.cfg.usersFile, username)
+				if readErr != nil {
+					errs = append(errs, fmt.Errorf("users ファイルの既存行の取得 %s: %w", username, readErr))
+					continue
+				}
+				log.Printf("Wi-Fi token identifier collision for %s; retaining its existing users-file entry", username)
+				skippedCollisions[username] = true
+				if found {
+					retainedLines[username] = line
+				}
+				continue
+			}
 			errs = append(errs, fmt.Errorf("トークンの作成 %s: %w", username, err))
 			continue
 		}
@@ -214,8 +226,16 @@ func (p *provisioner) reconcile() error {
 	// すでにあるトークンの key を読む。読めなければ (失効・set_key されていない) 作り直す。
 	// 部員でなくなった部員のトークンは消す (roles/radius の radius_wifi_prune と同じ)
 	for _, token := range managed {
+		if token.identifier != p.cfg.tokenPrefix+token.username {
+			if err := p.authentik.delete("/api/v3/core/tokens/" + url.PathEscape(token.identifier) + "/"); err != nil {
+				errs = append(errs, fmt.Errorf("旧 username のトークンの削除 %s: %w", token.identifier, err))
+				continue
+			}
+			log.Printf("deleted Wi-Fi token %s (username changed)", token.identifier)
+			continue
+		}
 		if !slices.Contains(usernames, token.username) {
-			if err := p.authentik.delete("/api/v3/core/tokens/" + token.identifier + "/"); err != nil {
+			if err := p.authentik.delete("/api/v3/core/tokens/" + url.PathEscape(token.identifier) + "/"); err != nil {
 				errs = append(errs, fmt.Errorf("トークンの削除 %s: %w", token.identifier, err))
 				continue
 			}
@@ -235,7 +255,7 @@ func (p *provisioner) reconcile() error {
 			continue
 		}
 		// view_key が 404 = 失効している。削除して作り直す
-		if err := p.authentik.delete("/api/v3/core/tokens/" + token.identifier + "/"); err != nil {
+		if err := p.authentik.delete("/api/v3/core/tokens/" + url.PathEscape(token.identifier) + "/"); err != nil {
 			errs = append(errs, fmt.Errorf("失効したトークンの削除 %s: %w", token.identifier, err))
 			continue
 		}
@@ -252,6 +272,9 @@ func (p *provisioner) reconcile() error {
 	// パスワードを失くしてしまうので、失敗が残っているときは今の内容のままにする
 	missing := make([]string, 0)
 	for _, username := range usernames {
+		if skippedCollisions[username] {
+			continue
+		}
 		if _, ok := passwords[username]; !ok {
 			missing = append(missing, username)
 		}
@@ -263,11 +286,44 @@ func (p *provisioner) reconcile() error {
 		return err
 	}
 
-	content := renderUsersFile(passwords)
+	content := renderUsersFileWithRetained(passwords, retainedLines)
 	if err := p.writeUsersFile(content); err != nil {
 		return fmt.Errorf("users ファイルの更新: %w", err)
 	}
 	return nil
+}
+
+func isTokenIdentifierConflict(err error) bool {
+	var apiErr *apiError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	if apiErr.status == http.StatusConflict {
+		return true
+	}
+	if apiErr.status != http.StatusBadRequest {
+		return false
+	}
+	body := strings.ToLower(apiErr.body)
+	return strings.Contains(body, "identifier") &&
+		(strings.Contains(body, "already exists") || strings.Contains(body, "unique") || strings.Contains(body, "duplicate"))
+}
+
+func existingUserLine(path, username string) (string, bool, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && fields[0] == username {
+			return strings.TrimSuffix(line, "\r"), true, nil
+		}
+	}
+	return "", false, nil
 }
 
 // createToken は部員トークン wifi-<username> を作り、key に新しいパスワードを設定して
@@ -287,7 +343,7 @@ func (p *provisioner) createToken(username string, pk any) (string, error) {
 	}); err != nil {
 		return "", err
 	}
-	if err := p.authentik.post204("/api/v3/core/tokens/"+identifier+"/set_key/", map[string]any{
+	if err := p.authentik.post204("/api/v3/core/tokens/"+url.PathEscape(identifier)+"/set_key/", map[string]any{
 		"key": password,
 	}); err != nil {
 		return "", err
@@ -298,11 +354,13 @@ func (p *provisioner) createToken(username string, pk any) (string, error) {
 // generatePassword は Wi-Fi パスワード (users ファイルに書いても壊れない文字だけ) を作る
 func generatePassword() (string, error) {
 	buf := make([]byte, passwordLength)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	for i, b := range buf {
-		buf[i] = passwordChars[int(b)%len(passwordChars)]
+	max := big.NewInt(int64(len(passwordChars)))
+	for i := range buf {
+		n, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			return "", err
+		}
+		buf[i] = passwordChars[n.Int64()]
 	}
 	return string(buf), nil
 }
@@ -310,9 +368,25 @@ func generatePassword() (string, error) {
 // renderUsersFile は users ファイルの内容を作る。部員は username でソートする
 // (roles/radius の dictsort と同じ並び)
 func renderUsersFile(passwords map[string]string) string {
+	return renderUsersFileWithRetained(passwords, nil)
+}
+
+func renderUsersFileWithRetained(passwords, retained map[string]string) string {
 	var b strings.Builder
 	b.WriteString(usersHeader)
-	for _, username := range slices.Sorted(maps.Keys(passwords)) {
+	usernames := make(map[string]bool, len(passwords)+len(retained))
+	for username := range passwords {
+		usernames[username] = true
+	}
+	for username := range retained {
+		usernames[username] = true
+	}
+	for _, username := range slices.Sorted(maps.Keys(usernames)) {
+		if line, ok := retained[username]; ok {
+			b.WriteString(line)
+			b.WriteByte('\n')
+			continue
+		}
 		fmt.Fprintf(&b, "%s Cleartext-Password := \"%s\"\n", username, passwords[username])
 	}
 	return b.String()

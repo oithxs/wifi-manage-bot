@@ -31,10 +31,21 @@ type userInfoEntry struct {
 }
 
 type authentikClient struct {
-	baseURL     string
-	token       string
-	sourceSlug  string
-	tokenPrefix string
+	baseURL          string
+	token            string
+	sourceSlug       string
+	tokenPrefix      string
+	tokenDescription string
+}
+
+func decodeJSONMap(raw []byte) (map[string]any, error) {
+	var data map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&data); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 func (c *authentikClient) get(path string, params map[string]string) (map[string]any, error) {
@@ -65,11 +76,7 @@ func (c *authentikClient) get(path string, params map[string]string) (map[string
 			body:   strings.TrimSpace(string(body)),
 		}
 	}
-	var data map[string]any
-	if err := json.Unmarshal(body, &data); err != nil {
-		return nil, err
-	}
-	return data, nil
+	return decodeJSONMap(body)
 }
 
 func (c *authentikClient) list(path string, params map[string]string) ([]map[string]any, error) {
@@ -95,6 +102,10 @@ func (c *authentikClient) list(path string, params map[string]string) ([]map[str
 		// 取りに行って 404 になり、これまでに取れた結果が全部捨てられてしまう
 		pagination, _ := data["pagination"].(map[string]any)
 		switch next := pagination["next"].(type) {
+		case json.Number:
+			if next.String() == "0" {
+				return results, nil
+			}
 		case float64:
 			if next == 0 {
 				return results, nil
@@ -164,11 +175,7 @@ func (c *authentikClient) send(method, path string, body []byte) (map[string]any
 	if len(raw) == 0 {
 		return nil, nil
 	}
-	var data map[string]any
-	if err := json.Unmarshal(raw, &data); err != nil {
-		return nil, err
-	}
-	return data, nil
+	return decodeJSONMap(raw)
 }
 
 func (c *authentikClient) userInfo(usernames []string) (map[string]userInfoEntry, error) {
@@ -248,7 +255,7 @@ func (c *authentikClient) usernameForDiscord(discordID string) (string, error) {
 // viewKey は部員トークン (wifi-<username>) の key を読む。
 // トークンがない・失効している (view_key が 404) のときは空文字を返す
 func (c *authentikClient) viewKey(identifier string) (string, error) {
-	data, err := c.get("/api/v3/core/tokens/"+identifier+"/view_key/", nil)
+	data, err := c.get("/api/v3/core/tokens/"+url.PathEscape(identifier)+"/view_key/", nil)
 	if err != nil {
 		var apiErr *apiError
 		if errors.As(err, &apiErr) && apiErr.status == http.StatusNotFound {
@@ -264,7 +271,29 @@ func (c *authentikClient) wifiPassword(username string) (string, error) {
 	// 部員トークン (wifi-<username>) の key = Wi-Fi (PEAP-MSCHAPv2) のパスワード。
 	// roles/radius と wifi-manage-bot の provisioner が users ファイルに書き込む値と同じ。
 	// トークンがなければ空文字 (未部員扱い)
-	return c.viewKey(c.tokenPrefix + username)
+	identifier := c.tokenPrefix + username
+	tokens, err := c.list("/api/v3/core/tokens/", map[string]string{
+		"intent": "app_password",
+		"search": identifier,
+	})
+	if err != nil {
+		return "", err
+	}
+	for _, token := range tokens {
+		tokenIdentifier, _ := token["identifier"].(string)
+		if tokenIdentifier != identifier {
+			continue
+		}
+		userObj, _ := token["user_obj"].(map[string]any)
+		tokenUsername, _ := userObj["username"].(string)
+		description, _ := token["description"].(string)
+		expiring, _ := token["expiring"].(bool)
+		if tokenUsername != username || description != c.tokenDescription || expiring {
+			return "", nil
+		}
+		return c.viewKey(identifier)
+	}
+	return "", nil
 }
 
 // errReason は *url.Error から根本の理由を取り出す (Python の URLError.reason に相当)
